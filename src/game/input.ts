@@ -24,6 +24,9 @@ const KEYMAP: Record<string, [axis: "moveX" | "moveZ", dir: 1 | -1]> = {
   KeyD: ["moveX", 1], ArrowRight: ["moveX", 1],
 };
 
+/** Клавиши, которые отслеживаются как «зажатые», но не двигают персонажа */
+const HELD_EXTRA = new Set(["Space", "ShiftLeft", "ShiftRight", "KeyE"]);
+
 export class Input {
   /** Normalized movement axes: moveX ∈ [-1,1] (left negative, right positive), moveZ ∈ [-1,1] (backward negative, forward positive). */
   moveX = 0;
@@ -58,6 +61,7 @@ export class Input {
       if (e.repeat) return;
       const m = KEYMAP[e.code];
       if (m) this.held.add(e.code);
+      if (HELD_EXTRA.has(e.code)) this.held.add(e.code);
       this.actions.add(e.code); // e.g. "KeyE" / "Escape" / "Space" are consumed directly by code
       this.recomputeAxes();
     });

@@ -9,7 +9,7 @@ import superjson from "superjson";
 import type { CreateTRPCReact } from "@trpc/react-query";
 import { trpc } from "@/providers/trpc";
 import type { ModuleId, RoomSnapshot, PlayerSnapshot } from "@contracts/types";
-import { GAME } from "./config";
+import { GAME, inflation } from "./config";
 
 type AppRouter = typeof trpc extends CreateTRPCReact<infer R, any> ? R : never;
 
@@ -38,57 +38,77 @@ async function wrap<T>(p: Promise<T>): Promise<NetResult<T>> {
   }
 }
 
-/** Локальное состояние комнаты для офлайн-режима */
+/** Цены на текущий день (кэшируются из сети; офлайн — считаем локально) */
+export interface PriceList {
+  shovel: number;
+  bread: number;
+  stew: number;
+  water: number;
+  modules: Record<string, number>;
+  inflation: number;
+}
+
+function localPrices(day: number): PriceList {
+  const price = (base: number) => Math.max(1, Math.ceil(base * inflation(day)));
+  return {
+    shovel: price(GAME.SHOVEL_COST),
+    bread: price(GAME.FOOD.bread.cost),
+    stew: price(GAME.FOOD.stew.cost),
+    water: price(GAME.FOOD.water.cost),
+    modules: {
+      concrete: price(GAME.COSTS.concrete),
+      roof: price(GAME.COSTS.roof),
+      door: price(GAME.COSTS.door),
+      generator: price(GAME.COSTS.generator),
+      supplies: price(GAME.COSTS.supplies),
+    },
+    inflation: inflation(day),
+  };
+}
+
 interface LocalRoom {
   code: string;
   day: number;
   money: number;
-  digsTotal: number;
+  pitDepth: number;
   modules: ModuleId[];
   playerId: number;
-  nextPid: number;
 }
 
-/**
- * NetSession — единая точка доступа к состоянию комнаты.
- * online=true — читает/пишет через сервер; online=false — локальная копия (одиночная игра).
- */
 export class NetSession {
   online = false;
   code = "";
   playerId = 0;
   playerName = "Игрок";
   private local: LocalRoom | null = null;
-  /** локальная копия состояния (заполняется и из сети, и офлайн) */
+  prices: PriceList = localPrices(1);
   room: RoomSnapshot = {
     code: "",
     day: 1,
     money: GAME.START_MONEY,
-    digsTotal: 0,
+    pitDepth: 0,
     modules: [],
     supplies: 0,
     status: "playing",
   };
-  /** друзья в комнате (без себя) */
   others: PlayerSnapshot[] = [];
 
   async create(name: string): Promise<NetResult<RoomSnapshot>> {
     const r = await wrap(backend.room.create.mutate({ name }));
     if (!r.ok || !r.data) {
-      // сервер недоступен — создаём офлайн-комнату
       this.online = false;
       this.local = {
         code: "LOCAL",
         day: 1,
         money: GAME.START_MONEY,
-        digsTotal: 0,
+        pitDepth: 0,
         modules: [],
         playerId: 1,
-        nextPid: 2,
       };
       this.code = "LOCAL";
       this.playerId = 1;
       this.playerName = name;
+      this.prices = localPrices(1);
       this.pullLocal();
       return { ok: true, data: this.room };
     }
@@ -97,6 +117,7 @@ export class NetSession {
     this.playerId = r.data.playerId;
     this.playerName = name;
     this.room = r.data.room;
+    void this.refreshPrices();
     return { ok: true, data: this.room };
   }
 
@@ -108,16 +129,36 @@ export class NetSession {
     this.playerId = r.data.playerId;
     this.playerName = name;
     this.room = r.data.room;
+    void this.refreshPrices();
     return { ok: true, data: this.room };
   }
 
-  /** Опрос состояния комнаты и списка игроков */
   async poll(): Promise<void> {
     if (!this.online) return;
     const r = await wrap(backend.room.get.query({ code: this.code }));
     if (!r.ok || !r.data) return;
+    const prevDay = this.room.day;
     this.room = r.data.room;
     this.others = r.data.players.filter((p) => p.id !== this.playerId);
+    if (this.room.day !== prevDay) this.refreshPrices();
+  }
+
+  async refreshPrices(): Promise<void> {
+    if (!this.online) {
+      this.prices = localPrices(this.room.day);
+      return;
+    }
+    const r = await wrap(backend.room.prices.query({ code: this.code }));
+    if (r.ok && r.data) {
+      this.prices = {
+        shovel: r.data.shovel,
+        bread: r.data.bread,
+        stew: r.data.stew,
+        water: r.data.water,
+        modules: r.data.modules as Record<string, number>,
+        inflation: r.data.inflation,
+      };
+    }
   }
 
   async pushPlayer(x: number, y: number, z: number, ry: number, anim: string, digs: number, earned: number): Promise<void> {
@@ -140,27 +181,29 @@ export class NetSession {
     return r.data.money;
   }
 
-  async dig(): Promise<{ digsTotal: number; pitReady: boolean } | null> {
+  /** Удар лопатой: meters — глубина снятого слоя (зависит от выносливости) */
+  async dig(meters: number): Promise<{ pitDepth: number; pitReady: boolean } | null> {
     if (!this.online) {
       if (!this.local) return null;
       if (!this.local.modules.includes("pit")) {
-        this.local.digsTotal++;
-        if (this.local.digsTotal >= GAME.PIT_DIGS) this.local.modules.push("pit");
+        this.local.pitDepth = Math.min(3, this.local.pitDepth + meters);
+        if (this.local.pitDepth >= 3) this.local.modules.push("pit");
       }
       this.pullLocal();
-      return { digsTotal: this.local.digsTotal, pitReady: this.local.modules.includes("pit") };
+      return { pitDepth: this.local.pitDepth, pitReady: this.local.modules.includes("pit") };
     }
-    const r = await wrap(backend.room.dig.mutate({ playerId: this.playerId }));
+    const r = await wrap(backend.room.dig.mutate({ playerId: this.playerId, meters }));
     if (!r.ok || !r.data) return null;
+    this.room.pitDepth = r.data.pitDepth;
     await this.poll();
     return r.data;
   }
 
+  /** Покупка модуля за общие деньги (цена с инфляцией — на сервере) */
   async buyModule(m: ModuleId): Promise<string | null> {
-    // возвращает null при успехе, строку ошибки при неудаче
     if (!this.online) {
       if (!this.local) return "OFFLINE";
-      const cost = GAME.COSTS[m] ?? 0;
+      const cost = localPrices(this.local.day).modules[m] ?? 0;
       if (this.local.modules.includes(m)) return "ALREADY_BUILT";
       const order: ModuleId[] = ["pit", "concrete", "roof", "door", "generator", "supplies"];
       for (let i = 0; i < order.indexOf(m); i++) {
@@ -175,7 +218,38 @@ export class NetSession {
     const r = await wrap(backend.room.buyModule.mutate({ playerId: this.playerId, module: m }));
     if (!r.ok) return r.error ?? "ERROR";
     await this.poll();
+    await this.refreshPrices();
     return null;
+  }
+
+  /** Покупка еды/воды/лопаты: списание с общей кассы */
+  async buyItem(item: "shovel" | "bread" | "stew" | "water"): Promise<string | null> {
+    if (!this.online) {
+      if (!this.local) return "OFFLINE";
+      const cost =
+        item === "shovel" ? this.prices.shovel : item === "bread" ? this.prices.bread : item === "stew" ? this.prices.stew : this.prices.water;
+      if (this.local.money < cost) return "NO_MONEY";
+      this.local.money -= cost;
+      this.pullLocal();
+      return null;
+    }
+    const r = await wrap(backend.room.buyItem.mutate({ playerId: this.playerId, item }));
+    if (!r.ok) return r.error ?? "ERROR";
+    if (r.data) this.room.money = r.data.money;
+    return null;
+  }
+
+  /** Штраф за подозрительную активность */
+  async fine(amount: number): Promise<void> {
+    if (!this.online) {
+      if (this.local) {
+        this.local.money = Math.max(0, this.local.money - amount);
+        this.pullLocal();
+      }
+      return;
+    }
+    const r = await wrap(backend.room.fine.mutate({ playerId: this.playerId, amount }));
+    if (r.ok && r.data) this.room.money = r.data.money;
   }
 
   async pushDay(day: number): Promise<void> {
@@ -187,7 +261,10 @@ export class NetSession {
       return;
     }
     const r = await wrap(backend.room.pushDay.mutate({ code: this.code, day }));
-    if (r.ok && r.data) this.room.day = r.data.day;
+    if (r.ok && r.data) {
+      this.room.day = r.data.day;
+      this.refreshPrices();
+    }
   }
 
   async finish(survived: boolean): Promise<PlayerSnapshot[]> {
@@ -202,11 +279,12 @@ export class NetSession {
       code: this.local.code,
       day: this.local.day,
       money: this.local.money,
-      digsTotal: this.local.digsTotal,
+      pitDepth: this.local.pitDepth,
       modules: [...this.local.modules],
       supplies: 0,
       status: "playing",
     };
+    this.prices = localPrices(this.local.day);
   }
 }
 
