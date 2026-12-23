@@ -16,8 +16,8 @@ export const rooms = mysqlTable("rooms", {
   day: int("day").notNull().default(1),
   /** Общая касса комнаты */
   money: int("money").notNull().default(120),
-  /** Сколько раз команда всего копала (для открытия котлована) */
-  digsTotal: int("digs_total").notNull().default(0),
+  /** Глубина котлована в метрах (0.0 – 3.0) */
+  pitDepth: float("pit_depth").notNull().default(0),
   /** Купленные модули бункера, JSON массив строк: pit, concrete, roof, door, generator, supplies */
   modules: varchar("modules", { length: 512 }).notNull().default("[]"),
   /** количество закупленной еды */
