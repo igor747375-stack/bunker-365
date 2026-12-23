@@ -23,7 +23,7 @@ export default function Home() {
   return (
     <div id="game-root" style={{ position: 'fixed', inset: 0, overflow: 'hidden', background: '#05080e' }}>
       <canvas id="game-canvas" ref={canvasRef} style={{ width: '100%', height: '100%', display: 'block', touchAction: 'none' }} />
-      <div id="ui-overlay" style={{ position: 'absolute', inset: 0 }} />
+      <div id="ui-overlay" style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
     </div>
   )
 }
