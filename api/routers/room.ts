@@ -7,7 +7,25 @@ import type { ModuleId, PlayerAnim, RoomSnapshot, PlayerSnapshot } from "../../c
 
 const MODULES: ModuleId[] = ["pit", "concrete", "roof", "door", "generator", "supplies"];
 const FINAL_DAY = 365;
-const PIT_DIGS_REQUIRED = 25;
+export const PIT_DEPTH_REQUIRED = 3.0;
+
+/** Базовые цены — инфляция до ×3 к концу года */
+const BASE_COSTS: Record<ModuleId, number> = {
+  pit: 0,
+  concrete: 900,
+  roof: 1700,
+  door: 2800,
+  generator: 4500,
+  supplies: 2200,
+};
+
+export function inflation(day: number): number {
+  return 1 + (Math.min(Math.max(day, 1), FINAL_DAY) / FINAL_DAY) * 2;
+}
+
+export function moduleCost(m: ModuleId, day: number): number {
+  return Math.ceil(BASE_COSTS[m] * inflation(day));
+}
 
 function genCode(): string {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -16,19 +34,21 @@ function genCode(): string {
   return code;
 }
 
-function toRoomSnapshot(r: typeof rooms.$inferSelect): RoomSnapshot {
-  let modules: ModuleId[] = [];
+function parseModules(json: string): ModuleId[] {
   try {
-    modules = JSON.parse(r.modules) as ModuleId[];
+    return JSON.parse(json) as ModuleId[];
   } catch {
-    modules = [];
+    return [];
   }
+}
+
+function toRoomSnapshot(r: typeof rooms.$inferSelect): RoomSnapshot {
   return {
     code: r.code,
     day: r.day,
     money: r.money,
-    digsTotal: r.digsTotal,
-    modules,
+    pitDepth: r.pitDepth,
+    modules: parseModules(r.modules),
     supplies: r.supplies,
     status: r.status as RoomSnapshot["status"],
   };
@@ -149,31 +169,28 @@ export const roomRouter = createRouter({
       return { money: fresh.money };
     }),
 
+  /** Один удар лопатой: meters — сколько метров грунта снято (клиент считает от выносливости) */
   dig: publicQuery
-    .input(z.object({ playerId: z.number().int() }))
+    .input(z.object({ playerId: z.number().int(), meters: z.number().min(0.02).max(0.15) }))
     .mutation(async ({ input }) => {
       const db = getDb();
       const me = (await db.select().from(players).where(eq(players.id, input.playerId)))[0];
       if (!me) throw new Error("PLAYER_NOT_FOUND");
       const room = (await db.select().from(rooms).where(eq(rooms.id, me.roomId)))[0];
       if (!room || room.status !== "playing") throw new Error("ROOM_CLOSED");
-      let modules: ModuleId[] = [];
-      try {
-        modules = JSON.parse(room.modules) as ModuleId[];
-      } catch {
-        modules = [];
-      }
-      if (modules.includes("pit")) return { digsTotal: room.digsTotal, pitReady: true };
-      const digsTotal = room.digsTotal + 1;
-      const pitReady = digsTotal >= PIT_DIGS_REQUIRED;
+      const modules = parseModules(room.modules);
+      if (modules.includes("pit")) return { pitDepth: PIT_DEPTH_REQUIRED, pitReady: true };
+      const pitDepth = Math.min(PIT_DEPTH_REQUIRED, room.pitDepth + input.meters);
+      const pitReady = pitDepth >= PIT_DEPTH_REQUIRED;
       if (pitReady && !modules.includes("pit")) modules.push("pit");
       await db
         .update(rooms)
-        .set({ digsTotal, modules: JSON.stringify(modules) })
+        .set({ pitDepth, modules: JSON.stringify(modules) })
         .where(eq(rooms.id, room.id));
-      return { digsTotal, pitReady };
+      return { pitDepth, pitReady };
     }),
 
+  /** Покупка модуля с учётом инфляции текущего дня */
   buyModule: publicQuery
     .input(z.object({ playerId: z.number().int(), module: z.enum(MODULES as [ModuleId, ...ModuleId[]]) }))
     .mutation(async ({ input }) => {
@@ -182,26 +199,13 @@ export const roomRouter = createRouter({
       if (!me) throw new Error("PLAYER_NOT_FOUND");
       const room = (await db.select().from(rooms).where(eq(rooms.id, me.roomId)))[0];
       if (!room || room.status !== "playing") throw new Error("ROOM_CLOSED");
-      let modules: ModuleId[] = [];
-      try {
-        modules = JSON.parse(room.modules) as ModuleId[];
-      } catch {
-        modules = [];
-      }
+      const modules = parseModules(room.modules);
       if (modules.includes(input.module)) throw new Error("ALREADY_BUILT");
       const idx = MODULES.indexOf(input.module);
       for (let i = 0; i < idx; i++) {
         if (!modules.includes(MODULES[i])) throw new Error("NOT_READY");
       }
-      const costs: Record<ModuleId, number> = {
-        pit: 0,
-        concrete: 800,
-        roof: 1500,
-        door: 2500,
-        generator: 4000,
-        supplies: 2000,
-      };
-      const cost = costs[input.module];
+      const cost = moduleCost(input.module, room.day);
       if (room.money < cost) throw new Error("NO_MONEY");
       modules.push(input.module);
       const supplies = input.module === "supplies" ? room.supplies + 10 : room.supplies;
@@ -211,6 +215,68 @@ export const roomRouter = createRouter({
         .where(eq(rooms.id, room.id));
       return { money: room.money - cost, modules };
     }),
+
+  /** Покупка товара (еда/вода/лопата): списание с общей кассы по ценам текущего дня */
+  buyItem: publicQuery
+    .input(
+      z.object({
+        playerId: z.number().int(),
+        item: z.enum(["shovel", "bread", "stew", "water"]),
+      })
+    )
+    .mutation(async ({ input }) => {
+      const db = getDb();
+      const me = (await db.select().from(players).where(eq(players.id, input.playerId)))[0];
+      if (!me) throw new Error("PLAYER_NOT_FOUND");
+      const room = (await db.select().from(rooms).where(eq(rooms.id, me.roomId)))[0];
+      if (!room || room.status !== "playing") throw new Error("ROOM_CLOSED");
+      const infl = inflation(room.day);
+      const price = (base: number) => Math.max(1, Math.ceil(base * infl));
+      const cost = input.item === "shovel" ? price(15) : input.item === "bread" ? price(3) : input.item === "stew" ? price(9) : price(1);
+      if (room.money < cost) throw new Error("NO_MONEY");
+      await db.update(rooms).set({ money: room.money - cost }).where(eq(rooms.id, room.id));
+      return { money: room.money - cost, cost };
+    }),
+
+  /** Штраф (подозрительные соседи): списание с общей кассы */
+  fine: publicQuery
+    .input(z.object({ playerId: z.number().int(), amount: z.number().int().min(1).max(1000) }))
+    .mutation(async ({ input }) => {
+      const db = getDb();
+      const me = (await db.select().from(players).where(eq(players.id, input.playerId)))[0];
+      if (!me) throw new Error("PLAYER_NOT_FOUND");
+      const room = (await db.select().from(rooms).where(eq(rooms.id, me.roomId)))[0];
+      if (!room || room.status !== "playing") throw new Error("ROOM_CLOSED");
+      const money = Math.max(0, room.money - input.amount);
+      await db.update(rooms).set({ money }).where(eq(rooms.id, room.id));
+      return { money };
+    }),
+
+  /** Цены на товары для магазина (чтобы клиенты считали одинаково) */
+  prices: publicQuery.input(z.object({ code: z.string() })).query(async ({ input }) => {
+    const db = getDb();
+    const room = (
+      await db.select().from(rooms).where(eq(rooms.code, input.code.toUpperCase().trim()))
+    )[0];
+    if (!room) throw new Error("ROOM_NOT_FOUND");
+    const infl = inflation(room.day);
+    const price = (base: number) => Math.max(1, Math.ceil(base * infl));
+    return {
+      day: room.day,
+      inflation: infl,
+      shovel: price(15),
+      bread: price(3),
+      stew: price(9),
+      water: price(1),
+      modules: {
+        concrete: price(BASE_COSTS.concrete),
+        roof: price(BASE_COSTS.roof),
+        door: price(BASE_COSTS.door),
+        generator: price(BASE_COSTS.generator),
+        supplies: price(BASE_COSTS.supplies),
+      },
+    };
+  }),
 
   pushDay: publicQuery
     .input(z.object({ code: z.string(), day: z.number().int().min(1).max(FINAL_DAY) }))
