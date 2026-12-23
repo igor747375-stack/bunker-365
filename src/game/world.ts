@@ -1,11 +1,12 @@
 /**
- * world.ts — сцена мира: участок, небо с циклом дня/ночи, растительность,
- * рабочая зона (грузовик, палатка, магазин) и визуализация этапов строительства бункера.
- * Вся геометрия — параметрическая (примитивы Three.js), без внешних ассетов кроме персонажа.
+ * world.ts — мир симулятора: участок, небо (солнце, луна, звёзды, облака, дождь),
+ * котлован растёт в МЕТРАХ, этапы строительства бункера, коллизии объектов.
+ * Вся геометрия параметрическая (Three.js), без внешних ассетов кроме персонажей.
  */
 
 import * as THREE from "three";
 import type { ModuleId } from "@contracts/types";
+import { GAME } from "./config";
 
 export interface ZoneSpec {
   id: "pit" | "truck" | "shop" | "tent";
@@ -20,7 +21,15 @@ export const ZONES: ZoneSpec[] = [
   { id: "tent", pos: new THREE.Vector3(-13, 0, 8), radius: 2.8 },
 ];
 
+/** Круглые коллайдеры статичных объектов */
+export const COLLIDERS: { x: number; z: number; r: number }[] = [
+  { x: ZONES[1].pos.x, z: ZONES[1].pos.z, r: 2.4 }, // грузовик
+  { x: ZONES[2].pos.x, z: ZONES[2].pos.z, r: 1.6 }, // прилавок
+  { x: ZONES[3].pos.x, z: ZONES[3].pos.z, r: 1.8 }, // палатка
+];
+
 const WORLD_SIZE = 90;
+const PIT_R = 2.3; // половина ширины котлована
 
 function seededRandom(seed: number): () => number {
   let s = seed >>> 0;
@@ -33,19 +42,27 @@ function seededRandom(seed: number): () => number {
 export class World {
   readonly group = new THREE.Group();
   readonly sun: THREE.DirectionalLight;
-  readonly moon: THREE.DirectionalLight;
   readonly hemi: THREE.HemisphereLight;
-  private skyMesh: THREE.Mesh;
   private skyMat: THREE.ShaderMaterial;
   private stars: THREE.Points;
+  private sunDisc: THREE.Sprite;
+  private moonDisc: THREE.Sprite;
+  private clouds: THREE.Group;
+  private cloudSpeeds: number[] = [];
+  private rain: THREE.Points;
+  private rainVel: Float32Array;
   private bunkerGroup = new THREE.Group();
   private builtModules = new Set<string>();
   private lampLight: THREE.PointLight;
-  private lampGlow: THREE.Mesh;
+  // части котлована (масштабируются по глубине)
+  private pitHole: THREE.Mesh;
+  private pitMound: THREE.Mesh;
+  private soilPile: THREE.Mesh;
+  private concreteWalls = new THREE.Group();
   private antennaLight: THREE.PointLight;
 
   constructor() {
-    // --- Небо: сфера с шейдером градиента по высоте ---
+    // --- Небо ---
     this.skyMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthWrite: false,
@@ -69,16 +86,15 @@ export class World {
           gl_FragColor = vec4(mix(bottomColor, topColor, t), 1.0);
         }`,
     });
-    this.skyMesh = new THREE.Mesh(new THREE.SphereGeometry(300, 24, 12), this.skyMat);
-    this.group.add(this.skyMesh);
+    this.group.add(new THREE.Mesh(new THREE.SphereGeometry(300, 24, 12), this.skyMat));
 
     // --- Звёзды ---
-    const starCount = 350;
+    const starCount = 400;
     const starPos = new Float32Array(starCount * 3);
     const rnd = seededRandom(42);
     for (let i = 0; i < starCount; i++) {
       const theta = rnd() * Math.PI * 2;
-      const phi = Math.acos(rnd() * 0.9); // верхняя часть неба
+      const phi = Math.acos(rnd() * 0.9);
       const r = 280;
       starPos[i * 3] = r * Math.sin(phi) * Math.cos(theta);
       starPos[i * 3 + 1] = r * Math.cos(phi) + 20;
@@ -88,9 +104,66 @@ export class World {
     starGeo.setAttribute("position", new THREE.BufferAttribute(starPos, 3));
     this.stars = new THREE.Points(
       starGeo,
-      new THREE.PointsMaterial({ color: 0xffffff, size: 1.4, sizeAttenuation: false, transparent: true, opacity: 0 })
+      new THREE.PointsMaterial({ color: 0xffffff, size: 1.3, sizeAttenuation: false, transparent: true, opacity: 0 })
     );
     this.group.add(this.stars);
+
+    // --- Диски солнца и луны ---
+    const makeDisc = (color: string, scale: number) => {
+      const c = document.createElement("canvas");
+      c.width = 64; c.height = 64;
+      const ctx = c.getContext("2d")!;
+      const g = ctx.createRadialGradient(32, 32, 6, 32, 32, 32);
+      g.addColorStop(0, color);
+      g.addColorStop(0.6, color);
+      g.addColorStop(1, "rgba(255,255,255,0)");
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 64, 64);
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false }));
+      sp.scale.set(scale, scale, 1);
+      return sp;
+    };
+    this.sunDisc = makeDisc("rgba(255,236,180,1)", 42);
+    this.moonDisc = makeDisc("rgba(205,215,255,0.9)", 26);
+    this.moonDisc.material.opacity = 0;
+    this.group.add(this.sunDisc, this.moonDisc);
+
+    // --- Облака ---
+    this.clouds = new THREE.Group();
+    const cloudMat = new THREE.MeshStandardMaterial({ color: 0xffffff, transparent: true, opacity: 0.75, roughness: 1 });
+    for (let i = 0; i < 7; i++) {
+      const puff = new THREE.Group();
+      const n = 3 + Math.floor(rnd() * 3);
+      for (let j = 0; j < n; j++) {
+        const s = new THREE.Mesh(new THREE.SphereGeometry(3 + rnd() * 3.5, 8, 6), cloudMat);
+        s.scale.y = 0.35;
+        s.position.set(j * 4 - n * 2 + rnd() * 2, rnd() * 1.5, rnd() * 3);
+        puff.add(s);
+      }
+      puff.position.set((rnd() - 0.5) * 220, 34 + rnd() * 16, (rnd() - 0.5) * 220);
+      this.clouds.add(puff);
+      this.cloudSpeeds.push(0.4 + rnd() * 0.8);
+    }
+    this.group.add(this.clouds);
+
+    // --- Дождь ---
+    const RAIN_N = 900;
+    this.rainVel = new Float32Array(RAIN_N);
+    const rainPos = new Float32Array(RAIN_N * 3);
+    for (let i = 0; i < RAIN_N; i++) {
+      rainPos[i * 3] = (rnd() - 0.5) * 70;
+      rainPos[i * 3 + 1] = rnd() * 24;
+      rainPos[i * 3 + 2] = (rnd() - 0.5) * 70;
+      this.rainVel[i] = 16 + rnd() * 8;
+    }
+    const rainGeo = new THREE.BufferGeometry();
+    rainGeo.setAttribute("position", new THREE.BufferAttribute(rainPos, 3));
+    this.rain = new THREE.Points(
+      rainGeo,
+      new THREE.PointsMaterial({ color: 0xaac4dd, size: 0.09, transparent: true, opacity: 0.55 })
+    );
+    this.rain.visible = false;
+    this.group.add(this.rain);
 
     // --- Свет ---
     this.hemi = new THREE.HemisphereLight(0xbfd9ff, 0x4a5d3a, 0.9);
@@ -98,14 +171,10 @@ export class World {
     this.sun = new THREE.DirectionalLight(0xffeecc, 1.6);
     this.sun.position.set(30, 50, 20);
     this.group.add(this.sun);
-    this.moon = new THREE.DirectionalLight(0x8fa8ff, 0);
-    this.moon.position.set(-30, 40, -20);
-    this.group.add(this.moon);
 
     // --- Земля ---
     const groundGeo = new THREE.PlaneGeometry(WORLD_SIZE, WORLD_SIZE, 48, 48);
     groundGeo.rotateX(-Math.PI / 2);
-    // лёгкий рельеф
     const posAttr = groundGeo.attributes.position as THREE.BufferAttribute;
     for (let i = 0; i < posAttr.count; i++) {
       const x = posAttr.getX(i);
@@ -126,18 +195,18 @@ export class World {
     const treeCount = 46;
     const trunkGeo = new THREE.CylinderGeometry(0.18, 0.28, 1.6, 6);
     const crownGeo = new THREE.ConeGeometry(1.25, 3.2, 7);
-    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x6b4a2f, roughness: 1 });
-    const crownMat = new THREE.MeshStandardMaterial({ color: 0x3f6d33, roughness: 1 });
-    const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCount);
-    const crowns = new THREE.InstancedMesh(crownGeo, crownMat, treeCount);
+    const trunks = new THREE.InstancedMesh(trunkGeo, new THREE.MeshStandardMaterial({ color: 0x6b4a2f, roughness: 1 }), treeCount);
+    const crowns = new THREE.InstancedMesh(crownGeo, new THREE.MeshStandardMaterial({ color: 0x3f6d33, roughness: 1 }), treeCount);
     const m = new THREE.Matrix4();
     const q = new THREE.Quaternion();
     const sc = new THREE.Vector3();
     const p = new THREE.Vector3();
     for (let i = 0; i < treeCount; i++) {
       const angle = rnd() * Math.PI * 2;
-      const dist = 22 + rnd() * 18;
-      p.set(Math.cos(angle) * dist, 0.8, Math.sin(angle) * dist);
+      const dist = 24 + rnd() * 18;
+      const tx = Math.cos(angle) * dist;
+      const tz = Math.sin(angle) * dist;
+      p.set(tx, 0.8, tz);
       const s = 0.8 + rnd() * 0.9;
       sc.set(s, s, s);
       q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), rnd() * Math.PI);
@@ -146,15 +215,18 @@ export class World {
       p.y = 0.8 + 1.6 * s + 1.4 * s;
       m.compose(p, q, sc);
       crowns.setMatrixAt(i, m);
+      COLLIDERS.push({ x: tx, z: tz, r: 0.5 });
     }
     trunks.instanceMatrix.needsUpdate = true;
     crowns.instanceMatrix.needsUpdate = true;
     this.group.add(trunks, crowns);
 
-    // --- Кусты и камни ---
-    const bushGeo = new THREE.IcosahedronGeometry(0.5, 0);
-    const bushMat = new THREE.MeshStandardMaterial({ color: 0x557a3d, roughness: 1 });
-    const bushes = new THREE.InstancedMesh(bushGeo, bushMat, 30);
+    // --- Кусты ---
+    const bushes = new THREE.InstancedMesh(
+      new THREE.IcosahedronGeometry(0.5, 0),
+      new THREE.MeshStandardMaterial({ color: 0x557a3d, roughness: 1 }),
+      30
+    );
     for (let i = 0; i < 30; i++) {
       const angle = rnd() * Math.PI * 2;
       const dist = 10 + rnd() * 26;
@@ -168,7 +240,7 @@ export class World {
     bushes.instanceMatrix.needsUpdate = true;
     this.group.add(bushes);
 
-    // --- Гравийная дорожка между зонами ---
+    // --- Площадки зон ---
     const pathMat = new THREE.MeshStandardMaterial({ color: 0x9c8a6d, roughness: 1 });
     for (const zone of ZONES) {
       const pad = new THREE.Mesh(new THREE.CircleGeometry(zone.radius * 0.8, 20), pathMat);
@@ -180,26 +252,52 @@ export class World {
     this.buildTruck();
     this.buildTent();
     this.buildShop();
-    this.buildPitMark();
 
-    // --- Бункер (группа этапов) ---
-    this.group.add(this.bunkerGroup);
-
-    // Фонарь у бункера
-    this.lampLight = new THREE.PointLight(0xffcc66, 0, 14);
-    this.lampLight.position.set(ZONES[0].pos.x + 3, 2.6, ZONES[0].pos.z + 3);
-    this.group.add(this.lampLight);
-    this.lampGlow = new THREE.Mesh(
-      new THREE.SphereGeometry(0.12, 8, 8),
-      new THREE.MeshBasicMaterial({ color: 0xffdd88 })
+    // --- Котлован (растёт по глубине) ---
+    const zone = ZONES[0];
+    this.pitHole = new THREE.Mesh(
+      new THREE.BoxGeometry(PIT_R * 2, 1, PIT_R * 2),
+      new THREE.MeshStandardMaterial({ color: 0x241a10, roughness: 1, side: THREE.BackSide })
     );
-    this.lampGlow.position.copy(this.lampLight.position);
-    this.lampGlow.visible = false;
-    this.group.add(this.lampGlow);
+    this.pitHole.position.set(zone.pos.x, -0.01, zone.pos.z);
+    this.pitHole.scale.y = 0.02;
+    this.group.add(this.pitHole);
+    // ступенчатые стенки земли
+    this.soilPile = new THREE.Mesh(
+      new THREE.CylinderGeometry(2.9, 3.4, 1, 12, 1, true),
+      new THREE.MeshStandardMaterial({ color: 0x6b5233, roughness: 1, side: THREE.DoubleSide })
+    );
+    this.soilPile.position.set(zone.pos.x, -0.01, zone.pos.z);
+    this.soilPile.scale.y = 0.02;
+    this.group.add(this.soilPile);
+    // насыпь рядом (куда девается земля)
+    this.pitMound = new THREE.Mesh(
+      new THREE.ConeGeometry(2.2, 1, 10),
+      new THREE.MeshStandardMaterial({ color: 0x5d4629, roughness: 1 })
+    );
+    this.pitMound.position.set(zone.pos.x + 5.5, 0.0, zone.pos.z + 1.5);
+    this.pitMound.scale.set(0.4, 0.02, 0.4);
+    this.group.add(this.pitMound);
+    // кольцо разметки
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(PIT_R + 0.05, PIT_R + 0.18, 28),
+      new THREE.MeshBasicMaterial({ color: 0xffd166, side: THREE.DoubleSide, transparent: true, opacity: 0.6 })
+    );
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.set(zone.pos.x, 0.04, zone.pos.z);
+    ring.name = "pit-ring";
+    this.group.add(ring);
+
+    // --- Бункер ---
+    this.group.add(this.bunkerGroup);
+    this.group.add(this.concreteWalls);
+
+    this.lampLight = new THREE.PointLight(0xffcc66, 0, 14);
+    this.lampLight.position.set(zone.pos.x + 3, 2.6, zone.pos.z + 3);
+    this.group.add(this.lampLight);
     this.antennaLight = new THREE.PointLight(0xff4444, 0, 20);
   }
 
-  // --- Зона работы: грузовик ---
   private buildTruck(): void {
     const g = new THREE.Group();
     const bodyMat = new THREE.MeshStandardMaterial({ color: 0xc75b39, roughness: 0.6, metalness: 0.3 });
@@ -224,12 +322,10 @@ export class World {
     this.group.add(g);
   }
 
-  // --- Палатка ---
   private buildTent(): void {
     const g = new THREE.Group();
-    const tentGeo = new THREE.CylinderGeometry(0.01, 1.9, 2.2, 4, 1);
     const tent = new THREE.Mesh(
-      tentGeo,
+      new THREE.CylinderGeometry(0.01, 1.9, 2.2, 4, 1),
       new THREE.MeshStandardMaterial({ color: 0x7a8a5a, roughness: 1, flatShading: true })
     );
     tent.position.y = 1.1;
@@ -239,7 +335,6 @@ export class World {
     this.group.add(g);
   }
 
-  // --- Прилавок магазина ---
   private buildShop(): void {
     const g = new THREE.Group();
     const stand = new THREE.Mesh(
@@ -259,7 +354,6 @@ export class World {
       pole.position.set(px, 1.15, 0.7);
       g.add(pole);
     }
-    // коробки с товаром
     const crateMat = new THREE.MeshStandardMaterial({ color: 0xb09468, roughness: 1 });
     for (let i = 0; i < 3; i++) {
       const crate = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.4, 0.5), crateMat);
@@ -272,85 +366,76 @@ export class World {
     this.group.add(g);
   }
 
-  // --- Метка котлована: кольцо верёвочек ---
-  private buildPitMark(): void {
-    const zone = ZONES[0];
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(zone.radius * 0.55, zone.radius * 0.62, 28),
-      new THREE.MeshBasicMaterial({ color: 0xffd166, side: THREE.DoubleSide, transparent: true, opacity: 0.7 })
-    );
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.set(zone.pos.x, 0.04, zone.pos.z);
-    ring.name = "pit-ring";
-    this.group.add(ring);
+  /** Установить глубину котлована в метрах (0–3) */
+  setPitDepth(depth: number): void {
+    const d = Math.max(0.02, Math.min(GAME.PIT_DEPTH, depth));
+    this.pitHole.scale.y = d;
+    this.pitHole.position.y = -d / 2;
+    this.soilPile.scale.y = d;
+    this.soilPile.position.y = -d / 2;
+    const grow = Math.min(1, depth / GAME.PIT_DEPTH);
+    this.pitMound.scale.set(0.4 + grow * 0.8, 0.02 + grow * 1.1, 0.4 + grow * 0.8);
+    this.pitMound.position.y = (0.02 + grow * 1.1) / 2;
+    // кольцо разметки исчезает по мере копки
+    const ring = this.group.getObjectByName("pit-ring");
+    if (ring) ring.visible = depth < 2.6;
   }
 
-  /** Визуализировать модуль бункера (вызывать по одному разу на модуль) */
+  /** Визуализация модуля бункера */
   buildModule(module: ModuleId): void {
     if (this.builtModules.has(module)) return;
     this.builtModules.add(module);
     const zone = ZONES[0];
     const cx = zone.pos.x;
     const cz = zone.pos.z;
+    const D = GAME.PIT_DEPTH;
 
     if (module === "pit") {
-      // котлован: тёмная яма с земляными стенками
-      const hole = new THREE.Mesh(
-        new THREE.BoxGeometry(4.6, 2.4, 4.6),
-        new THREE.MeshStandardMaterial({ color: 0x2e2419, roughness: 1, side: THREE.BackSide })
-      );
-      hole.position.set(cx, -1.15, cz);
-      const rim = new THREE.Mesh(
-        new THREE.TorusGeometry(3.1, 0.28, 6, 24),
-        new THREE.MeshStandardMaterial({ color: 0x7a5c3a, roughness: 1 })
-      );
-      rim.rotation.x = Math.PI / 2;
-      rim.position.set(cx, 0.06, cz);
-      this.bunkerGroup.add(hole, rim);
+      this.setPitDepth(D);
     }
     if (module === "concrete") {
+      // стены внутри ямы — от дна до поверхности
       const mat = new THREE.MeshStandardMaterial({ color: 0x9a9a94, roughness: 0.85 });
-      const wallN = new THREE.Mesh(new THREE.BoxGeometry(4.4, 2.2, 0.24), mat);
-      wallN.position.set(cx, -1.1, cz - 2.1);
+      const wallN = new THREE.Mesh(new THREE.BoxGeometry(PIT_R * 2, D, 0.24), mat);
+      wallN.position.set(cx, -D / 2, cz - PIT_R + 0.12);
       const wallS = wallN.clone();
-      wallS.position.z = cz + 2.1;
-      const wallW = new THREE.Mesh(new THREE.BoxGeometry(0.24, 2.2, 4.4), mat);
-      wallW.position.set(cx - 2.1, -1.1, cz);
+      wallS.position.z = cz + PIT_R - 0.12;
+      const wallW = new THREE.Mesh(new THREE.BoxGeometry(0.24, D, PIT_R * 2), mat);
+      wallW.position.set(cx - PIT_R + 0.12, -D / 2, cz);
       const wallE = wallW.clone();
-      wallE.position.x = cx + 2.1;
-      const floor = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.2, 4.4), mat);
-      floor.position.set(cx, -2.2, cz);
-      this.bunkerGroup.add(wallN, wallS, wallW, wallE, floor);
+      wallE.position.x = cx + PIT_R - 0.12;
+      const floor = new THREE.Mesh(new THREE.BoxGeometry(PIT_R * 2, 0.2, PIT_R * 2), mat);
+      floor.position.set(cx, -D - 0.1, cz);
+      this.concreteWalls.add(wallN, wallS, wallW, wallE, floor);
     }
     if (module === "roof") {
       const slab = new THREE.Mesh(
-        new THREE.BoxGeometry(5.2, 0.35, 5.2),
+        new THREE.BoxGeometry(PIT_R * 2 + 0.8, 0.35, PIT_R * 2 + 0.8),
         new THREE.MeshStandardMaterial({ color: 0x8b8b85, roughness: 0.9 })
       );
-      slab.position.set(cx, 0.28, cz);
+      slab.position.set(cx, 0.22, cz);
       const grass = new THREE.Mesh(
-        new THREE.BoxGeometry(5.0, 0.12, 5.0),
+        new THREE.BoxGeometry(PIT_R * 2 + 0.6, 0.12, PIT_R * 2 + 0.6),
         new THREE.MeshStandardMaterial({ color: 0x6d8f4e, roughness: 1 })
       );
-      grass.position.set(cx, 0.5, cz);
+      grass.position.set(cx, 0.44, cz);
       this.bunkerGroup.add(slab, grass);
     }
     if (module === "door") {
-      // люк со ступеньками
       const frame = new THREE.Mesh(
         new THREE.BoxGeometry(1.4, 0.3, 1.8),
         new THREE.MeshStandardMaterial({ color: 0x4c5a66, roughness: 0.4, metalness: 0.7 })
       );
-      frame.position.set(cx, 0.62, cz + 2.2);
+      frame.position.set(cx, 0.55, cz + PIT_R + 0.2);
       const hatch = new THREE.Mesh(
         new THREE.BoxGeometry(1.1, 0.14, 1.4),
         new THREE.MeshStandardMaterial({ color: 0x33404d, roughness: 0.35, metalness: 0.8 })
       );
-      hatch.position.set(cx, 0.8, cz + 2.2);
+      hatch.position.set(cx, 0.73, cz + PIT_R + 0.2);
       const stepMat = new THREE.MeshStandardMaterial({ color: 0x777771, roughness: 0.9 });
-      for (let i = 0; i < 4; i++) {
-        const step = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.16, 0.5), stepMat);
-        step.position.set(cx, -0.1 - i * 0.5, cz + 1.4 - i * 0.5);
+      for (let i = 0; i < 6; i++) {
+        const step = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.12, 0.42), stepMat);
+        step.position.set(cx, 0.35 - i * 0.52, cz + PIT_R - 0.35 - i * 0.42);
         this.bunkerGroup.add(step);
       }
       this.bunkerGroup.add(frame, hatch);
@@ -366,18 +451,15 @@ export class World {
         new THREE.MeshStandardMaterial({ color: 0x444444, metalness: 0.8, roughness: 0.4 })
       );
       pipe.position.set(cx + 3.6, 1.6, cz - 1.4);
-      // столб фонаря
       const pole = new THREE.Mesh(
         new THREE.CylinderGeometry(0.06, 0.08, 2.6, 6),
         new THREE.MeshStandardMaterial({ color: 0x555555 })
       );
       pole.position.set(cx + 3, 1.3, cz + 3);
       this.bunkerGroup.add(shed, pipe, pole);
-      this.lampLight.intensity = 0; // включится ночью (setNight)
-      this.lampGlow.visible = true;
+      this.lampLight.intensity = 0;
     }
     if (module === "supplies") {
-      // ящики с запасами + антенна
       const crateMat = new THREE.MeshStandardMaterial({ color: 0xa8845c, roughness: 1 });
       for (let i = 0; i < 6; i++) {
         const crate = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.55, 0.7), crateMat);
@@ -389,20 +471,20 @@ export class World {
         new THREE.CylinderGeometry(0.04, 0.06, 3.2, 6),
         new THREE.MeshStandardMaterial({ color: 0x888888, metalness: 0.7, roughness: 0.4 })
       );
-      mast.position.set(cx - 2.4, 1.6 + 0.4, cz - 2.4);
+      mast.position.set(cx - 2.4, 2.0, cz - 2.4);
       const beacon = new THREE.Mesh(
         new THREE.SphereGeometry(0.1, 8, 8),
         new THREE.MeshBasicMaterial({ color: 0xff4444 })
       );
-      beacon.position.set(cx - 2.4, 3.3 + 0.4, cz - 2.4);
+      beacon.position.set(cx - 2.4, 3.7, cz - 2.4);
       this.antennaLight.position.copy(beacon.position);
       this.antennaLight.intensity = 0.6;
       this.bunkerGroup.add(mast, beacon, this.antennaLight);
     }
   }
 
-  /** night ∈ [0,1], dayProgress — позиция солнца внутри дня [0,1] */
-  updateSky(night: number, dayProgress: number, t: number): void {
+  /** night ∈ [0,1]; hour — час суток; rain — идёт ли дождь */
+  updateSky(night: number, hour: number, t: number, rain: boolean): void {
     const dayTop = new THREE.Color(0x3a7bd5);
     const dayBot = new THREE.Color(0xcfe8f5);
     const duskTop = new THREE.Color(0x2a3560);
@@ -411,25 +493,58 @@ export class World {
     const nightBot = new THREE.Color(0x111a2e);
     const top = dayTop.clone().lerp(duskTop, Math.min(1, night * 2)).lerp(nightTop, Math.max(0, night * 2 - 1));
     const bot = dayBot.clone().lerp(duskBot, Math.min(1, night * 2)).lerp(nightBot, Math.max(0, night * 2 - 1));
+    if (rain) {
+      top.lerp(new THREE.Color(0x4a5566), 0.5);
+      bot.lerp(new THREE.Color(0x6a7686), 0.5);
+    }
     (this.skyMat.uniforms.topColor.value as THREE.Color).copy(top);
     (this.skyMat.uniforms.bottomColor.value as THREE.Color).copy(bot);
 
-    this.sun.intensity = 1.6 * (1 - night);
-    this.moon.intensity = 0.35 * night;
-    this.hemi.intensity = 0.9 - 0.55 * night;
+    const daylight = Math.max(0, Math.sin(((hour - 6) / 12) * Math.PI));
+    this.sun.intensity = (1.6 - 1.1 * (rain ? 0.6 : 0)) * daylight * (1 - night * 0.4);
+    this.hemi.intensity = 0.9 - 0.55 * night - (rain ? 0.2 : 0);
     (this.stars.material as THREE.PointsMaterial).opacity = Math.max(0, night * 1.2 - 0.25);
 
-    // солнце дуга в течение дня
-    const sunAngle = dayProgress * Math.PI;
-    this.sun.position.set(Math.cos(sunAngle) * 60, Math.sin(sunAngle) * 50 + 8, 25);
-    // мерцание антенны
+    // Солнце по дуге 6:00 → 18:00
+    const sunA = ((hour - 6) / 12) * Math.PI;
+    const sx = Math.cos(sunA) * 140;
+    const sy = Math.sin(sunA) * 100;
+    this.sun.position.set(sx, Math.max(4, sy), 40);
+    this.sunDisc.position.set(sx * 1.6, Math.max(6, sy * 1.6), 60);
+    this.sunDisc.material.opacity = Math.max(0, daylight) * (1 - night);
+    this.sunDisc.material.rotation = 0;
+    // Луна противофазно
+    const moonA = sunA + Math.PI;
+    this.moonDisc.position.set(Math.cos(moonA) * 150, Math.max(6, Math.sin(moonA) * 100), -60);
+    this.moonDisc.material.opacity = night * 0.9;
+
+    // Облака дрейфуют
+    this.clouds.children.forEach((c, i) => {
+      c.position.x += this.cloudSpeeds[i] * 0.016;
+      if (c.position.x > 140) c.position.x = -140;
+    });
+
+    // Дождь
+    if (rain) {
+      this.rain.visible = true;
+      const pos = this.rain.geometry.attributes.position as THREE.BufferAttribute;
+      for (let i = 0; i < pos.count; i++) {
+        let y = pos.getY(i) - this.rainVel[i] * 0.016;
+        if (y < 0) y = 20 + Math.random() * 4;
+        pos.setY(i, y);
+      }
+      pos.needsUpdate = true;
+    } else {
+      this.rain.visible = false;
+    }
+
     if (this.antennaLight.intensity > 0) {
       this.antennaLight.intensity = 0.4 + Math.sin(t * 4) * 0.3;
     }
   }
 
   setLampOn(on: boolean): void {
-    if (this.lampGlow.visible) this.lampLight.intensity = on ? 1.4 : 0;
+    this.lampLight.intensity = on ? 1.4 : 0;
   }
 
   get built(): ReadonlySet<string> {
